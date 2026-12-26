@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+coverage/
+
+# Environment configuration
+.env
+.env.*
+!.env.example
+
+# Credentials and keys
+*.pem
+*.key
+*.ppk
+credentials.json
+secrets.json
+.aws/
+
+# Logs
+*.log
+logs/
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+tmp/
+temp/
