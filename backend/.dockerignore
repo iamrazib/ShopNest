@@ -1,0 +1,40 @@
+
+# Dependencies
+node_modules/
+
+# Automated testing
+tests/
+coverage/
+test-results/
+.nyc_output/
+**/*.test.js
+**/*.spec.js
+
+# Environment variables
+.env
+.env.*
+
+# Git files
+.git/
+.gitignore
+
+# Logs
+*.log
+npm-debug.log*
+
+# Development configuration
+eslint.config.js
+eslint.config.mjs
+eslint.config.cjs
+
+# IDE files
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Documentation
+README.md
+docs/

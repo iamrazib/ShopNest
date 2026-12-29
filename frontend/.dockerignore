@@ -1,0 +1,38 @@
+
+# Dependencies
+node_modules/
+
+# Local production build
+dist/
+
+# Coverage reports
+coverage/
+.nyc_output/
+test-results/
+
+# Environment variables
+.env
+.env.*
+
+# Git files
+.git/
+.gitignore
+
+# Logs
+*.log
+npm-debug.log*
+
+# TypeScript cache
+*.tsbuildinfo
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Documentation
+README.md
+docs/
