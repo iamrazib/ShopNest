@@ -1,10 +1,10 @@
 name: CI
-
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,32 +13,29 @@ jobs:
   frontend-ci:
     name: frontend-ci (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        node: [20, 22]
+        node: [22, 24]
+    defaults:
+      run:
+        working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Install dependencies
-        working-directory: frontend
-        run: npm ci
-      - name: Lint
-        working-directory: frontend
-        run: npm run lint
-      - name: Test
-        working-directory: frontend
-        run: npm test
-      - name: Build
-        working-directory: frontend
-        run: npm run build
-      - name: Upload built frontend
-        if: matrix.node == 22
-        uses: actions/upload-artifact@v4
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:coverage
+      - run: npm run build
+      - uses: actions/upload-artifact@v7
+        if: matrix.node == 24
         with:
           name: frontend-dist
           path: frontend/dist/
@@ -46,46 +43,96 @@ jobs:
           retention-days: 7
 
   backend-ci:
-    name: backend-ci (Python ${{ matrix.python }})
+    name: backend-ci (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11', '3.12']
+        node: [22, 24]
+    env:
+      NODE_ENV: test
+      APP_VERSION: test
+      DB_HOST: 127.0.0.1
+      DB_PORT: '5432'
+      POSTGRES_DB: shopnest_test
+      POSTGRES_USER: shopnest_user
+      POSTGRES_PASSWORD: disposable_ci_only
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: shopnest_test
+          POSTGRES_USER: shopnest_user
+          POSTGRES_PASSWORD: disposable_ci_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U shopnest_user -d shopnest_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    defaults:
+      run:
+        working-directory: backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: ${{ matrix.python }}
-      - name: Install dependencies
-        run: python -m pip install -r backend/requirements.txt ruff
-      - name: Lint
-        run: ruff check backend
-      - name: Test
-        run: python -m unittest discover -s backend -p 'test_*.py' -v
-      - name: Compile
-        run: python -m compileall -q backend
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - name: Initialize isolated test database
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d shopnest_test < ../database/init.sql
+          docker exec "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d shopnest_test -c 'UPDATE products SET stock = 100'
+      - run: npm run test:coverage
+      - name: Verify test cleanup
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          state=$(docker exec "$PG_CONTAINER" psql -U "$POSTGRES_USER" -d shopnest_test -Atc 'SELECT count(*), min(stock), max(stock), (SELECT count(*) FROM orders), (SELECT count(*) FROM order_items) FROM products')
+          echo "$state"
+          test "$state" = '8|100|100|0|0'
 
   package-release:
-    name: package-release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [frontend-ci, backend-ci]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Assemble tracked Docker build contexts
+        run: |
+          set -euo pipefail
+          mkdir release
+          git archive "$GITHUB_SHA" backend frontend database/init.sql docker-compose.yml | tar -x -C release
+          cd release
+          for file in backend/Dockerfile frontend/Dockerfile database/init.sql docker-compose.yml; do
+            test -s "$file"
+          done
+          if find . -type f \( -name '.env' -o -name '.env.*' -o -name '*.pem' -o -name '*.key' -o -name '.npmrc' \) ! -name '*.example' | grep .; then
+            echo "Unexpected private configuration in release"
+            exit 1
+          fi
+          printf '%s\n' "$GITHUB_SHA" > BUILD_COMMIT
+      - uses: actions/download-artifact@v8
         with:
           name: frontend-dist
-          path: frontend/dist
-      - name: Assemble immutable release
-        run: |
-          mkdir -p release/frontend
-          cp -R backend release/backend
-          cp -R frontend/dist release/frontend/dist
-          cp compose.yaml Dockerfile.backend Dockerfile.frontend release/
-          printf '%s\n' "${GITHUB_SHA}" > release/BUILD_COMMIT
-      - uses: actions/upload-artifact@v4
+          path: release/frontend/dist
+      - name: Verify frontend output
+        run: test -s release/frontend/dist/index.html
+      - uses: actions/upload-artifact@v7
         with:
           name: shopnest-release
           path: release/
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14

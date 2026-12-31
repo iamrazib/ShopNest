@@ -16,8 +16,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: shopnest-ec2
+  cancel-in-progress: false
+
 jobs:
   rollback:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.SHOPNEST_ROLLBACK_ENABLED == 'true' &&
+      (inputs.target == 'staging' || vars.SHOPNEST_PRODUCTION_ENABLED == 'true')
     runs-on: ubuntu-latest
     environment: ${{ inputs.target }}
     steps:

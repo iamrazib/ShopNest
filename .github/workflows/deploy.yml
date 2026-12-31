@@ -11,21 +11,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: shopnest-deploy-${{ github.event.workflow_run.head_branch }}
+  group: shopnest-ec2
   cancel-in-progress: false
 
 jobs:
   deploy-staging:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main'
+    if: >-
+      vars.SHOPNEST_CD_ENABLED == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
           name: shopnest-release
           path: release
+      - name: Verify release identity
+        env:
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: test "$(cat release/BUILD_COMMIT)" = "$EXPECTED_SHA"
       - name: Create release archive
         run: tar -czf shopnest-release.tar.gz -C release .
       - name: Configure SSH
@@ -49,15 +58,20 @@ jobs:
 
   deploy-production:
     needs: deploy-staging
+    if: vars.SHOPNEST_PRODUCTION_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
           name: shopnest-release
           path: release
+      - name: Verify release identity
+        env:
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: test "$(cat release/BUILD_COMMIT)" = "$EXPECTED_SHA"
       - name: Create release archive
         run: tar -czf shopnest-release.tar.gz -C release .
       - name: Configure SSH
