@@ -1,3 +1,4 @@
+
 name: CD
 
 on:
@@ -9,86 +10,218 @@ on:
 permissions:
   actions: read
   contents: read
+  id-token: write
 
 concurrency:
   group: shopnest-ec2
   cancel-in-progress: false
 
+env:
+  AWS_REGION: ap-south-1
+  S3_BUCKET: shopnest-releases-893946677719-ap-south-1
+  EC2_INSTANCE_ID: i-082653e770a92a474
+
 jobs:
   deploy-staging:
+    name: Deploy ShopNest to staging
+
     if: >-
       vars.SHOPNEST_CD_ENABLED == 'true' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
-    environment: staging
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
-          name: shopnest-release
-          path: release
-      - name: Verify release identity
-        env:
-          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: test "$(cat release/BUILD_COMMIT)" = "$EXPECTED_SHA"
-      - name: Create release archive
-        run: tar -czf shopnest-release.tar.gz -C release .
-      - name: Configure SSH
-        env:
-          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ vars.EC2_KNOWN_HOSTS }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Deploy to staging
-        env:
-          EC2_HOST: ${{ vars.EC2_HOST }}
-          EC2_USER: ${{ vars.EC2_USER }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          scp -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes shopnest-release.tar.gz "$EC2_USER@$EC2_HOST:/tmp/shopnest-$RELEASE_SHA.tar.gz"
-          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" "sudo /opt/shopnest/bin/deploy.sh deploy '$RELEASE_SHA' '/tmp/shopnest-$RELEASE_SHA.tar.gz'"
 
-  deploy-production:
-    needs: deploy-staging
-    if: vars.SHOPNEST_PRODUCTION_ENABLED == 'true'
     runs-on: ubuntu-latest
-    environment: production
+    timeout-minutes: 45
+
+    environment: staging
+
     steps:
-      - uses: actions/download-artifact@v8
+      - name: Download successful CI release
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ github.event.workflow_run.id }}
           name: shopnest-release
           path: release
+
       - name: Verify release identity
         env:
           EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: test "$(cat release/BUILD_COMMIT)" = "$EXPECTED_SHA"
-      - name: Create release archive
-        run: tar -czf shopnest-release.tar.gz -C release .
-      - name: Configure SSH
-        env:
-          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ vars.EC2_KNOWN_HOSTS }}
+        shell: bash
         run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Deploy approved release to production
+          set -euo pipefail
+
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+
+          test -s release/BUILD_COMMIT
+          test "$(cat release/BUILD_COMMIT)" = "$EXPECTED_SHA"
+
+          for file in \
+            docker-compose.yml \
+            backend/Dockerfile \
+            frontend/Dockerfile \
+            database/init.sql; do
+
+            test -s "release/$file"
+          done
+
+          echo "Release identity verified: $EXPECTED_SHA"
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::893946677719:role/ShopNest-GitHub-Deploy-Role
+          aws-region: ap-south-1
+          role-session-name: ShopNestStagingDeployment
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Package and upload release to S3
+        id: package
         env:
-          EC2_HOST: ${{ vars.EC2_HOST }}
-          EC2_USER: ${{ vars.EC2_USER }}
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
         run: |
-          scp -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes shopnest-release.tar.gz "$EC2_USER@$EC2_HOST:/tmp/shopnest-$RELEASE_SHA.tar.gz"
-          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" "sudo /opt/shopnest/bin/deploy.sh deploy '$RELEASE_SHA' '/tmp/shopnest-$RELEASE_SHA.tar.gz'"
+          set -euo pipefail
+
+          S3_URI="s3://${S3_BUCKET}/releases/${RELEASE_SHA}/shopnest-release.tar.gz"
+
+          # Reuse the existing archive on repeated deployment.
+          if aws s3 ls "$S3_URI" | grep -q 'shopnest-release.tar.gz$'; then
+
+            echo "Release already exists in S3"
+
+            aws s3 cp "$S3_URI" \
+              shopnest-release.tar.gz \
+              --only-show-errors
+
+          else
+
+            tar -czf shopnest-release.tar.gz -C release .
+
+            aws s3 cp shopnest-release.tar.gz \
+              "$S3_URI" \
+              --only-show-errors
+
+          fi
+
+          CHECKSUM=$(sha256sum shopnest-release.tar.gz | awk '{print $1}')
+
+          echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "checksum=$CHECKSUM" >> "$GITHUB_OUTPUT"
+
+          echo "Release SHA: $RELEASE_SHA"
+          echo "SHA256: $CHECKSUM"
+          echo "S3 URI: $S3_URI"
+
+      - name: Trigger EC2 deployment using SSM
+        id: deployment
+        env:
+          RELEASE_SHA: ${{ steps.package.outputs.release_sha }}
+          CHECKSUM: ${{ steps.package.outputs.checksum }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$CHECKSUM" =~ ^[a-f0-9]{64}$ ]]
+
+          PARAMETERS=$(jq -n \
+            --arg sha "$RELEASE_SHA" \
+            --arg checksum "$CHECKSUM" \
+            '{
+              commands: [
+                ("/opt/shopnest/bin/deploy.sh deploy " + $sha + " " + $checksum)
+              ],
+              executionTimeout: ["1800"]
+            }')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "ShopNest staging deployment" \
+            --timeout-seconds 600 \
+            --parameters "$PARAMETERS" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+      - name: Wait for deployment completion
+        env:
+          COMMAND_ID: ${{ steps.deployment.outputs.command_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 200); do
+
+            if STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null); then
+
+              echo "Attempt $attempt: $STATUS"
+
+              case "$STATUS" in
+                Success)
+                  exit 0
+                  ;;
+                Pending|InProgress|Delayed|Cancelling)
+                  ;;
+                *)
+                  echo "Deployment failed: $STATUS"
+                  exit 1
+                  ;;
+              esac
+
+            else
+              echo "Waiting for SSM command information"
+            fi
+
+            sleep 10
+
+          done
+
+          echo "Deployment monitoring timed out"
+          exit 1
+
+      - name: Display deployment result
+        if: always() && steps.deployment.outputs.command_id != ''
+        env:
+          COMMAND_ID: ${{ steps.deployment.outputs.command_id }}
+        shell: bash
+        run: |
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID" \
+            --query '{
+              Status:Status,
+              ResponseCode:ResponseCode,
+              Output:StandardOutputContent,
+              Errors:StandardErrorContent
+            }' \
+            --output json
+
+      - name: Deployment summary
+        if: success()
+        env:
+          RELEASE_SHA: ${{ steps.package.outputs.release_sha }}
+        run: |
+          {
+            echo "## ShopNest staging deployment"
+            echo ""
+            echo "- Status: Successful"
+            echo "- Release: $RELEASE_SHA"
+            echo "- Environment: staging"
+            echo "- Authentication: AWS OIDC"
+            echo "- Deployment method: AWS SSM"
+            echo "- Release storage: Private Amazon S3"
+            echo "- Application: http://13.234.19.118"
+          } >> "$GITHUB_STEP_SUMMARY"
