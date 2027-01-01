@@ -3,54 +3,159 @@ name: Roll back release
 on:
   workflow_dispatch:
     inputs:
-      target:
-        description: Environment to roll back
-        type: choice
-        options: [staging, production]
-        required: true
       release_id:
-        description: Full or abbreviated commit SHA of a release already retained on the EC2 host
+        description: Full 40-character SHA of a retained release
         type: string
         required: true
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: shopnest-ec2
   cancel-in-progress: false
 
+env:
+  AWS_REGION: ap-south-1
+  EC2_INSTANCE_ID: i-082653e770a92a474
+
 jobs:
-  rollback:
+  rollback-staging:
+    name: Roll back ShopNest staging
     if: >-
       github.ref == 'refs/heads/main' &&
-      vars.SHOPNEST_ROLLBACK_ENABLED == 'true' &&
-      (inputs.target == 'staging' || vars.SHOPNEST_PRODUCTION_ENABLED == 'true')
+      vars.SHOPNEST_ROLLBACK_ENABLED == 'true'
+
     runs-on: ubuntu-latest
-    environment: ${{ inputs.target }}
+    timeout-minutes: 20
+    environment: staging
+
     steps:
       - name: Validate release ID
         env:
           RELEASE_ID: ${{ inputs.release_id }}
+        shell: bash
         run: |
-          if [[ ! "$RELEASE_ID" =~ ^[a-fA-F0-9]{7,40}$ ]]; then
-            echo "release_id must be a 7-40 character hexadecimal commit SHA" >&2
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_ID" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "Release ID must be a full 40-character Git SHA"
             exit 2
           fi
-      - name: Configure SSH
+
+          echo "Rollback target: $RELEASE_ID"
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::893946677719:role/ShopNest-GitHub-Deploy-Role
+          aws-region: ap-south-1
+          role-session-name: ShopNestStagingRollback
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Trigger rollback using SSM
+        id: rollback
         env:
-          DEPLOY_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN_HOSTS: ${{ vars.EC2_KNOWN_HOSTS }}
-        run: |
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/known_hosts
-      - name: Roll back on selected environment
-        env:
-          EC2_HOST: ${{ vars.EC2_HOST }}
-          EC2_USER: ${{ vars.EC2_USER }}
           RELEASE_ID: ${{ inputs.release_id }}
+        shell: bash
         run: |
-          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" "sudo /opt/shopnest/bin/deploy.sh rollback '$RELEASE_ID'"
+          set -euo pipefail
+
+          [[ "$RELEASE_ID" =~ ^[a-f0-9]{40}$ ]]
+
+          PARAMETERS=$(jq -n \
+            --arg release "$RELEASE_ID" \
+            '{
+              commands: [
+                ("/opt/shopnest/bin/deploy.sh rollback " + $release)
+              ],
+              executionTimeout: ["900"]
+            }')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "ShopNest staging rollback" \
+            --timeout-seconds 120 \
+            --parameters "$PARAMETERS" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "command_id=$COMMAND_ID" >> "$GITHUB_OUTPUT"
+          echo "SSM Command ID: $COMMAND_ID"
+
+      - name: Wait for rollback completion
+        env:
+          COMMAND_ID: ${{ steps.rollback.outputs.command_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 110); do
+
+            if STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null); then
+
+              echo "Attempt $attempt: $STATUS"
+
+              case "$STATUS" in
+                Success)
+                  exit 0
+                  ;;
+                Pending|InProgress|Delayed|Cancelling)
+                  ;;
+                *)
+                  echo "Rollback failed: $STATUS"
+                  exit 1
+                  ;;
+              esac
+
+            else
+              echo "Waiting for SSM command information"
+            fi
+
+            sleep 10
+          done
+
+          echo "Rollback monitoring timed out"
+          exit 1
+
+      - name: Display rollback result
+        if: always() && steps.rollback.outputs.command_id != ''
+        env:
+          COMMAND_ID: ${{ steps.rollback.outputs.command_id }}
+        shell: bash
+        run: |
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID" \
+            --query '{
+              Status:Status,
+              ResponseCode:ResponseCode,
+              Output:StandardOutputContent,
+              Errors:StandardErrorContent
+            }' \
+            --output json
+
+      - name: Rollback summary
+        if: success()
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+        shell: bash
+        run: |
+          {
+            echo "## ShopNest staging rollback"
+            echo ""
+            echo "- Status: Successful"
+            echo "- Restored release: $RELEASE_ID"
+            echo "- Environment: staging"
+            echo "- Authentication: AWS OIDC"
+            echo "- Execution method: AWS SSM"
+            echo "- Application: http://13.234.19.118"
+          } >> "$GITHUB_STEP_SUMMARY"
